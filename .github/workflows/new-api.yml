@@ -283,3 +283,30 @@ jobs:
           overwrite_files: true
           make_latest: false
           fail_on_unmatched_files: true
+
+      # 确保 New API 不被标记为 Latest
+      - name: Disable Latest Release
+        if: steps.check.outputs.should_build == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+
+          RELEASE_ID=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${API}/releases/tags/new-api" |
+            jq -er '.id')
+
+          curl -fsSL \
+            -X PATCH \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${API}/releases/${RELEASE_ID}" \
+            -d '{"make_latest":"false"}'
+
+          echo "New API Latest status disabled."
