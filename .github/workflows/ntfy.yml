@@ -2,15 +2,13 @@
 name: Build ntfy for Termux
 
 on:
-  # 每天 UTC 03:00 检查官方更新
   schedule:
     - cron: "0 3 * * *"
 
-  # 手动触发构建
   workflow_dispatch:
     inputs:
       force:
-        description: "强制重新构建当前版本"
+        description: "Force rebuild even if upstream version has not changed"
         required: false
         type: boolean
         default: false
@@ -18,7 +16,6 @@ on:
 permissions:
   contents: write
 
-# 独立构建，不影响其他软件
 concurrency:
   group: build-ntfy
   cancel-in-progress: false
@@ -27,20 +24,23 @@ jobs:
   build:
     name: ntfy Android ARM64
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
-      # 获取当前仓库
+      # ========================================
+      # 1. 检查官方最新版本
+      # ========================================
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 检查官方 Latest 版本
-      - name: Check upstream latest version
+      - name: Check upstream version
         id: check
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FORCE_BUILD: ${{ inputs.force }}
+          FORCE_BUILD: ${{ github.event.inputs.force || 'false' }}
         run: |
           set -euo pipefail
 
@@ -69,7 +69,6 @@ jobs:
 
           if [ "$STATUS" = "200" ]; then
 
-            # 读取上次构建版本
             OLD_VERSION=$(jq -r '.body // ""' existing.json |
               sed -n 's/^Upstream-Version: //p' |
               head -n 1)
@@ -80,7 +79,7 @@ jobs:
               echo "Already up to date. Skipping build."
               echo "should_build=false" >> "$GITHUB_OUTPUT"
             else
-              echo "New version detected: ${VERSION}"
+              echo "New version detected or force build requested."
               echo "should_build=true" >> "$GITHUB_OUTPUT"
             fi
 
@@ -90,11 +89,15 @@ jobs:
 
           else
             echo "GitHub API returned HTTP ${STATUS}"
+            cat existing.json
             exit 1
           fi
 
-      # 下载官方对应版本源码
-      - name: Checkout upstream source
+      # ========================================
+      # 2. 下载官方源码
+      # ========================================
+
+      - name: Checkout ntfy source
         if: steps.check.outputs.should_build == 'true'
         uses: actions/checkout@v4
         with:
@@ -103,10 +106,13 @@ jobs:
           path: source
           fetch-depth: 1
 
-      # 读取官方指定的 Go 版本
-      - name: Read Go version
+      # ========================================
+      # 3. 获取 Go 版本
+      # ========================================
+
+      - name: Detect Go version
         if: steps.check.outputs.should_build == 'true'
-        id: go
+        id: goversion
         shell: bash
         run: |
           set -euo pipefail
@@ -125,6 +131,8 @@ jobs:
             fi
           fi
 
+          GO_VERSION="${GO_VERSION#go}"
+
           if [ -z "$GO_VERSION" ]; then
             echo "Cannot determine Go version."
             exit 1
@@ -133,16 +141,19 @@ jobs:
           echo "Required Go version: ${GO_VERSION}"
           echo "version=${GO_VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Go
+      # ========================================
+      # 4. 安装构建环境
+      # ========================================
+
+      - name: Set up Go
         if: steps.check.outputs.should_build == 'true'
         uses: actions/setup-go@v6
         with:
-          go-version: ${{ steps.go.outputs.version }}
+          go-version: ${{ steps.goversion.outputs.version }}
           cache: true
           cache-dependency-path: source/go.sum
 
-      # 安装 Node.js
-      - name: Setup Node.js
+      - name: Set up Node.js
         if: steps.check.outputs.should_build == 'true'
         uses: actions/setup-node@v4
         with:
@@ -150,25 +161,41 @@ jobs:
           cache: npm
           cache-dependency-path: source/web/package-lock.json
 
-      # 安装 Python
-      - name: Setup Python
+      - name: Set up Python
         if: steps.check.outputs.should_build == 'true'
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      # 安装 Android NDK
-      - name: Setup Android NDK
+      - name: Set up Java
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # ========================================
+      # 5. 安装 Android SDK 和 NDK
+      # ========================================
+
+      - name: Setup Android SDK
+        if: steps.check.outputs.should_build == 'true'
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK
         if: steps.check.outputs.should_build == 'true'
         shell: bash
         run: |
           set -euo pipefail
 
           NDK_VERSION="27.2.12479018"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
+
+          echo "Android SDK: ${SDK_ROOT}"
 
           sdkmanager --install "ndk;${NDK_VERSION}"
 
-          NDK_PATH="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          NDK_PATH="${SDK_ROOT}/ndk/${NDK_VERSION}"
 
           CC="${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
 
@@ -177,23 +204,46 @@ jobs:
             exit 1
           fi
 
-          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
-          echo "ANDROID_CC=${CC}" >> "$GITHUB_ENV"
+          {
+            echo "ANDROID_HOME=${SDK_ROOT}"
+            echo "ANDROID_SDK_ROOT=${SDK_ROOT}"
+            echo "ANDROID_NDK_HOME=${NDK_PATH}"
+            echo "ANDROID_CC=${CC}"
+          } >> "$GITHUB_ENV"
 
           echo "Android NDK: ${NDK_PATH}"
           echo "Android CC: ${CC}"
 
-      # 构建 Web 页面
-      - name: Build web frontend
+      - name: Install build tools
+        if: steps.check.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y binutils
+
+      # ========================================
+      # 6. 构建 Web 前端
+      # ========================================
+
+      - name: Build Web
         if: steps.check.outputs.should_build == 'true'
         working-directory: source
         shell: bash
         run: |
           set -euo pipefail
 
-          make web
+          echo "Installing Web dependencies..."
+          make web-deps
 
-      # 构建官方文档
+          echo "Building Web frontend..."
+          make web-build
+
+      # ========================================
+      # 7. 构建文档
+      # ========================================
+
       - name: Build documentation
         if: steps.check.outputs.should_build == 'true'
         working-directory: source
@@ -201,58 +251,80 @@ jobs:
         run: |
           set -euo pipefail
 
+          echo "Building ntfy documentation..."
           make docs
 
-      # 交叉编译 Android ARM64
-      - name: Build Android ARM64
+      # ========================================
+      # 8. 编译 Android ARM64
+      # ========================================
+
+      - name: Build ntfy Android ARM64
         if: steps.check.outputs.should_build == 'true'
+        id: build
         working-directory: source
         shell: bash
         env:
-          VERSION: ${{ steps.check.outputs.version }}
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: "1"
+          CC: ${{ env.ANDROID_CC }}
         run: |
           set -euo pipefail
+
+          VERSION="${{ steps.check.outputs.version }}"
+          COMMIT=$(git rev-parse --short HEAD)
+          BUILD_DATE=$(date +%s)
 
           mkdir -p ../dist
 
-          BIN="../dist/ntfy-android-arm64"
+          echo "================================"
+          echo "Building ntfy"
+          echo "Version: ${VERSION}"
+          echo "Commit: ${COMMIT}"
+          echo "GOOS: ${GOOS}"
+          echo "GOARCH: ${GOARCH}"
+          echo "CGO_ENABLED: ${CGO_ENABLED}"
+          echo "CC: ${CC}"
+          echo "================================"
 
-          echo "Building ntfy ${VERSION} for Android ARM64..."
+          go version
+          go env GOOS GOARCH CGO_ENABLED CC
 
-          CGO_ENABLED=1 \
-          GOOS=android \
-          GOARCH=arm64 \
-          CC="${ANDROID_CC}" \
           go build \
             -tags "sqlite_omit_load_extension,osusergo,netgo" \
-            -trimpath \
-            -ldflags "-s -w -X main.version=${VERSION}" \
-            -o "$BIN" .
+            -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${BUILD_DATE}" \
+            -o ../dist/ntfy-android-arm64 \
+            .
 
-          chmod +x "$BIN"
+          echo "Build completed."
 
-          ls -lh "$BIN"
+          ls -lh ../dist/ntfy-android-arm64
 
-      # 验证 ELF 架构和 Android 动态链接器
-      - name: Verify Android binary
-        if: steps.check.outputs.should_build == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
+          # 验证 ELF 文件架构
+          readelf -h ../dist/ntfy-android-arm64
 
-          BIN="dist/ntfy-android-arm64"
+          readelf -h ../dist/ntfy-android-arm64 |
+            grep -q "AArch64" || {
+              echo "ERROR: Binary is not ARM64."
+              exit 1
+            }
 
-          file "$BIN" | tee dist/build-info.txt
+          # 验证 Android 动态链接器
+          readelf -l ../dist/ntfy-android-arm64 |
+            grep -F "/system/bin/linker64" || {
+              echo "ERROR: Android linker64 not found."
+              exit 1
+            }
 
-          grep -q "ARM aarch64" dist/build-info.txt
+          echo "Android ARM64 binary verification successful."
 
-          readelf -l "$BIN" | tee -a dist/build-info.txt
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
 
-          grep -Fq "/system/bin/linker64" dist/build-info.txt
+      # ========================================
+      # 9. 打包并生成 SHA256
+      # ========================================
 
-          echo "Android ARM64 verification passed."
-
-      # 打包并生成 SHA256 校验文件
       - name: Package binary
         if: steps.check.outputs.should_build == 'true'
         id: checksum
@@ -262,6 +334,8 @@ jobs:
 
           cd dist
 
+          chmod +x ntfy-android-arm64
+
           tar -czf ntfy-android-arm64.tar.gz \
             ntfy-android-arm64
 
@@ -270,7 +344,20 @@ jobs:
             ntfy-android-arm64.tar.gz \
             > SHA256SUMS
 
+          cat > build-info.txt <<EOF
+          Project: ntfy
+          Upstream-Version: ${{ steps.build.outputs.version }}
+          Commit: ${{ steps.build.outputs.commit }}
+          Platform: Android
+          Architecture: ARM64
+          CGO: enabled
+          SQLite: enabled
+          EOF
+
+          echo "================================"
+          echo "Build files:"
           ls -lh
+          echo "================================"
 
           echo "SHA256:"
           cat SHA256SUMS
@@ -281,46 +368,34 @@ jobs:
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
-      # 创建或更新 Release
-      - name: Publish ntfy Release
+      # ========================================
+      # 10. 发布 GitHub Release
+      # ========================================
+
+      - name: Publish Release
         if: steps.check.outputs.should_build == 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ntfy
           name: ntfy for Termux
-
           body: |
-            ## ntfy for Termux
+            ## ntfy for Android ARM64
 
-            Upstream-Version: ${{ steps.check.outputs.version }}
+            - Upstream-Version: ${{ steps.build.outputs.version }}
+            - Commit: ${{ steps.build.outputs.commit }}
+            - Platform: Android
+            - Architecture: ARM64
+            - CGO: enabled
+            - SQLite: enabled
 
-            ### Build Information
+            ### Files
 
-            | Item | Value |
+            | File | Description |
             |---|---|
-            | Project | ntfy |
-            | Upstream | binwiederhier/ntfy |
-            | Version | ${{ steps.check.outputs.version }} |
-            | Platform | Android |
-            | Architecture | ARM64 / aarch64 |
-            | Environment | Termux |
-            | Linker | /system/bin/linker64 |
-            | CGO | Enabled |
-            | SQLite | go-sqlite3 |
-
-            ### Installation
-
-            ```bash
-            tar -xzf ntfy-android-arm64.tar.gz
-            chmod +x ntfy-android-arm64
-            ./ntfy-android-arm64 serve --listen-http :2586
-            ```
-
-            ### Official Source
-
-            https://github.com/binwiederhier/ntfy
-
-            https://github.com/binwiederhier/ntfy/releases/latest
+            | `ntfy-android-arm64` | Android ARM64 executable |
+            | `ntfy-android-arm64.tar.gz` | Compressed executable |
+            | `SHA256SUMS` | SHA256 checksums |
+            | `build-info.txt` | Build information |
 
             ### SHA256
 
@@ -328,13 +403,23 @@ jobs:
             ${{ steps.checksum.outputs.content }}
             ```
 
+            ### Termux Usage
+
+            ```bash
+            tar -xzf ntfy-android-arm64.tar.gz
+            chmod +x ntfy-android-arm64
+            ./ntfy-android-arm64 serve --listen-http :2586
+            ```
+
+            ---
+            Automatically built from the official ntfy repository.
           files: |
             dist/ntfy-android-arm64
             dist/ntfy-android-arm64.tar.gz
             dist/SHA256SUMS
             dist/build-info.txt
-
           overwrite_files: true
-          make_latest: false
-          prerelease: true
           fail_on_unmatched_files: true
+          draft: false
+          prerelease: true
+          make_latest: false
