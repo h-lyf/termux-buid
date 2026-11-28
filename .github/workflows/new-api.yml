@@ -1,0 +1,346 @@
+
+name: Build New API for Termux
+
+on:
+  # 每天 UTC 03:00 检查
+  # 新加坡 / 中国时间 11:00
+  schedule:
+    - cron: "0 3 * * *"
+
+  # 手动运行
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "强制重新构建当前官方 Latest 版本"
+        required: false
+        type: boolean
+        default: false
+
+# 仅允许操作当前仓库的 Release
+permissions:
+  contents: write
+
+# 只限制 New API 自己的构建任务
+concurrency:
+  group: build-new-api
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: New API Android ARM64
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      # ==========================================
+      # 1. Checkout 当前仓库
+      # ==========================================
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ==========================================
+      # 2. 检查官方 Latest Release
+      # ==========================================
+      - name: Check upstream latest version
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BUILD: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          API="https://api.github.com/repos/QuantumNous/new-api/releases/latest"
+
+          echo "Checking official New API Latest Release..."
+
+          RELEASE=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API")
+
+          VERSION=$(jq -er \
+            '.tag_name | select(type == "string" and length > 0)' \
+            <<< "$RELEASE")
+
+          echo "Official Latest Version: ${VERSION}"
+
+          # 保存版本号
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+          # New API 专属 Release Tag
+          RELEASE_TAG="new-api-${VERSION}"
+
+          echo "Checking local Release: ${RELEASE_TAG}"
+
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")
+
+          if [ "$STATUS" = "200" ] && [ "$FORCE_BUILD" != "true" ]; then
+
+            echo "Version ${VERSION} has already been built."
+            echo "Skipping build."
+
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+
+          elif [ "$STATUS" = "200" ] || [ "$STATUS" = "404" ]; then
+
+            echo "Building New API ${VERSION}..."
+
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+          else
+
+            echo "GitHub API returned HTTP ${STATUS}"
+            exit 1
+
+          fi
+
+      # ==========================================
+      # 3. 下载官方指定版本源码
+      # ==========================================
+      - name: Checkout upstream source
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: QuantumNous/new-api
+          ref: ${{ steps.check.outputs.version }}
+          path: source
+          fetch-depth: 1
+
+      # ==========================================
+      # 4. 获取源码要求的 Go 版本
+      # ==========================================
+      - name: Read Go version
+        if: steps.check.outputs.should_build == 'true'
+        id: go
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          GO_VERSION=$(sed -nE \
+            's/^toolchain go([0-9.]+)$/\1/p' \
+            source/go.mod | head -n 1)
+
+          if [ -z "$GO_VERSION" ]; then
+            GO_VERSION=$(sed -nE \
+              's/^go ([0-9.]+)$/\1/p' \
+              source/go.mod | head -n 1)
+          fi
+
+          if [ -z "$GO_VERSION" ]; then
+            echo "Cannot determine Go version from source/go.mod"
+            exit 1
+          fi
+
+          echo "Required Go version: ${GO_VERSION}"
+
+          echo "version=${GO_VERSION}" >> "$GITHUB_OUTPUT"
+
+      # ==========================================
+      # 5. 安装 Go
+      # ==========================================
+      - name: Setup Go
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: true
+          cache-dependency-path: source/go.sum
+
+      # ==========================================
+      # 6. 安装 Bun
+      # ==========================================
+      - name: Setup Bun
+        if: steps.check.outputs.should_build == 'true'
+        uses: oven-sh/setup-bun@v2
+
+      # ==========================================
+      # 7. 构建前端
+      # ==========================================
+      - name: Build frontend
+        if: steps.check.outputs.should_build == 'true'
+        working-directory: source/web
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Installing frontend dependencies..."
+
+          bun install --frozen-lockfile
+
+          echo "Building frontend..."
+
+          bun run build
+
+          echo "Frontend build completed."
+
+      # ==========================================
+      # 8. 编译 Android ARM64
+      # ==========================================
+      - name: Build Android ARM64
+        if: steps.check.outputs.should_build == 'true'
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION="${{ steps.check.outputs.version }}"
+
+          mkdir -p ../dist
+
+          BIN="../dist/new-api-android-arm64-${VERSION}"
+
+          echo "=========================================="
+          echo "Building New API"
+          echo "Version: ${VERSION}"
+          echo "OS: Android"
+          echo "Architecture: ARM64"
+          echo "CGO: Disabled"
+          echo "=========================================="
+
+          CGO_ENABLED=0 \
+          GOOS=android \
+          GOARCH=arm64 \
+          go build \
+            -trimpath \
+            -ldflags "-s -w -X github.com/QuantumNous/new-api/common.Version=${VERSION}" \
+            -o "$BIN" .
+
+          chmod +x "$BIN"
+
+          echo
+          echo "Build completed."
+
+          ls -lh "$BIN"
+
+      # ==========================================
+      # 9. 验证二进制文件
+      # ==========================================
+      - name: Verify Android binary
+        if: steps.check.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION="${{ steps.check.outputs.version }}"
+
+          BIN="dist/new-api-android-arm64-${VERSION}"
+
+          echo "Checking binary..."
+
+          file "$BIN" | tee dist/build-info.txt
+
+          # 检查 ARM64
+          grep -q "ARM aarch64" dist/build-info.txt
+
+          echo
+          echo "Checking Android linker..."
+
+          readelf -l "$BIN" | tee -a dist/build-info.txt
+
+          # 必须使用 Android Bionic linker
+          grep -Fq "/system/bin/linker64" dist/build-info.txt
+
+          echo
+          echo "Android ARM64 verification passed."
+
+      # ==========================================
+      # 10. 打包和生成 SHA256
+      # ==========================================
+      - name: Package binary
+        if: steps.check.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION="${{ steps.check.outputs.version }}"
+
+          BIN="new-api-android-arm64-${VERSION}"
+
+          cd dist
+
+          echo "Creating archive..."
+
+          tar -czf "${BIN}.tar.gz" "$BIN"
+
+          echo "Generating SHA256..."
+
+          sha256sum \
+            "$BIN" \
+            "${BIN}.tar.gz" \
+            > SHA256SUMS
+
+          echo
+          echo "Build artifacts:"
+
+          ls -lh
+
+          echo
+          cat SHA256SUMS
+
+      # ==========================================
+      # 11. 发布 New API 独立 Release
+      # ==========================================
+      - name: Publish New API Release
+        if: steps.check.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: new-api-${{ steps.check.outputs.version }}
+          name: New API ${{ steps.check.outputs.version }} - Termux ARM64
+
+          body: |
+            ## New API for Termux
+
+            Automatically built from the official upstream release.
+
+            ### Build Information
+
+            | Item | Value |
+            |---|---|
+            | Project | New API |
+            | Upstream | QuantumNous/new-api |
+            | Version | ${{ steps.check.outputs.version }} |
+            | Platform | Android |
+            | Architecture | ARM64 / aarch64 |
+            | Environment | Termux |
+            | Linker | /system/bin/linker64 |
+            | CGO | Disabled |
+
+            ### Installation
+
+            Download the Android ARM64 binary or tar.gz archive.
+
+            ```bash
+            tar -xzf new-api-android-arm64-${{ steps.check.outputs.version }}.tar.gz
+
+            mv new-api-android-arm64-${{ steps.check.outputs.version }} new-api
+
+            chmod +x new-api
+
+            ./new-api -port 3000
+            ```
+
+            ### SHA256
+
+            Verify downloaded files using SHA256SUMS.
+
+            ### Official Source
+
+            https://github.com/QuantumNous/new-api
+
+            https://github.com/QuantumNous/new-api/releases/tag/${{ steps.check.outputs.version }}
+
+          files: |
+            dist/new-api-android-arm64-${{ steps.check.outputs.version }}
+            dist/new-api-android-arm64-${{ steps.check.outputs.version }}.tar.gz
+            dist/SHA256SUMS
+            dist/build-info.txt
+
+          overwrite_files: true
+          make_latest: false
+          fail_on_unmatched_files: true
