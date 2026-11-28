@@ -302,7 +302,7 @@ jobs:
           tag_name: new-api
 
           # 永远使用同一个 Release 名称
-          name: New API - Termux Android ARM64
+          name: New API
 
           body: |
             ## New API for Termux
