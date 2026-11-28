@@ -233,7 +233,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: new-api
-          name: New API
+          name: new-api
 
           body: |
             ## New API for Android ARM64

@@ -377,7 +377,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ntfy
-          name: ntfy for Termux
+          name: ntfy
           body: |
             ## ntfy for Android ARM64
 
