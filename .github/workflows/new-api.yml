@@ -236,7 +236,7 @@ jobs:
           name: New API
 
           body: |
-            ## New API for Termux
+            ## New API for Android ARM64
 
             Upstream-Version: ${{ steps.check.outputs.version }}
 
