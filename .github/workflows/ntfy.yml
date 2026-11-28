@@ -381,34 +381,42 @@ jobs:
           body: |
             ## ntfy for Android ARM64
 
-            - Upstream-Version: ${{ steps.build.outputs.version }}
-            - Commit: ${{ steps.build.outputs.commit }}
-            - Platform: Android
-            - Architecture: ARM64
-            - CGO: enabled
-            - SQLite: enabled
+            Upstream-Version: ${{ steps.build.outputs.version }}
 
-            ### Files
+            ### Build Information
 
-            | File | Description |
+            | Item | Value |
             |---|---|
-            | `ntfy-android-arm64` | Android ARM64 executable |
-            | `ntfy-android-arm64.tar.gz` | Compressed executable |
-            | `SHA256SUMS` | SHA256 checksums |
-            | `build-info.txt` | Build information |
+            | Project | ntfy |
+            | Upstream | binwiederhier/ntfy |
+            | Version | ${{ steps.build.outputs.version }} |
+            | Platform | Android |
+            | Architecture | ARM64 / aarch64 |
+            | Environment | Termux |
+            | Linker | /system/bin/linker64 |
+            | CGO | Enabled |
+            | SQLite | Enabled |
 
-            ### SHA256
-
-            ```text
-            ${{ steps.checksum.outputs.content }}
-            ```
-
-            ### Termux Usage
+            ### Installation
 
             ```bash
             tar -xzf ntfy-android-arm64.tar.gz
             chmod +x ntfy-android-arm64
             ./ntfy-android-arm64 serve --listen-http :2586
+            ```
+
+            ### Official Source
+
+            https://github.com/binwiederhier/ntfy
+
+            ### Official Releases
+
+            https://github.com/binwiederhier/ntfy/releases/latest
+
+            ### SHA256
+
+            ```text
+            ${{ steps.checksum.outputs.content }}
             ```
 
             ---
