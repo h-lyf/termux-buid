@@ -201,6 +201,7 @@ jobs:
       # 打包并生成 SHA256 校验文件
       - name: Package binary
         if: steps.check.outputs.should_build == 'true'
+        id: checksum
         shell: bash
         run: |
           set -euo pipefail
@@ -219,6 +220,12 @@ jobs:
 
           echo "SHA256:"
           cat SHA256SUMS
+
+          {
+            echo 'content<<EOF'
+            cat SHA256SUMS
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
 
       # 创建或更新 Release
       - name: Publish New API Release
@@ -263,7 +270,9 @@ jobs:
 
             ### SHA256
 
-            Verify downloaded files using SHA256SUMS.
+            ```text
+            ${{ steps.checksum.outputs.content }}
+            ```
 
           files: |
             dist/new-api-android-arm64
