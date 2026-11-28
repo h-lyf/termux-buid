@@ -16,11 +16,11 @@ on:
         type: boolean
         default: false
 
-# 仅允许操作当前仓库的 Release
+# 当前工作流只需要操作自己仓库的 Release
 permissions:
   contents: write
 
-# 只限制 New API 自己的构建任务
+# 独立的并发组，不影响其他软件
 concurrency:
   group: build-new-api
   cancel-in-progress: false
@@ -66,30 +66,45 @@ jobs:
 
           echo "Official Latest Version: ${VERSION}"
 
-          # 保存版本号
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
 
-          # New API 专属 Release Tag
-          RELEASE_TAG="new-api-${VERSION}"
+          # 所有 New API 版本共用同一个 Tag
+          RELEASE_TAG="new-api"
 
-          echo "Checking local Release: ${RELEASE_TAG}"
+          echo "Checking existing Release: ${RELEASE_TAG}"
 
-          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+          STATUS=$(curl -sS -o existing.json -w "%{http_code}" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")
 
-          if [ "$STATUS" = "200" ] && [ "$FORCE_BUILD" != "true" ]; then
+          if [ "$STATUS" = "200" ]; then
 
-            echo "Version ${VERSION} has already been built."
-            echo "Skipping build."
+            # 读取上次构建的官方版本
+            OLD_VERSION=$(jq -r '.body // ""' existing.json |
+              sed -n 's/^Upstream-Version: //p' |
+              head -n 1)
 
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Previously built version: ${OLD_VERSION:-unknown}"
 
-          elif [ "$STATUS" = "200" ] || [ "$STATUS" = "404" ]; then
+            if [ "$OLD_VERSION" = "$VERSION" ] && [ "$FORCE_BUILD" != "true" ]; then
 
-            echo "Building New API ${VERSION}..."
+              echo "New API is already up to date."
+              echo "Skipping build."
+
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+
+            else
+
+              echo "New version detected: ${VERSION}"
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+            fi
+
+          elif [ "$STATUS" = "404" ]; then
+
+            echo "New API Release does not exist."
+            echo "First build: ${VERSION}"
 
             echo "should_build=true" >> "$GITHUB_OUTPUT"
 
@@ -133,7 +148,7 @@ jobs:
           fi
 
           if [ -z "$GO_VERSION" ]; then
-            echo "Cannot determine Go version from source/go.mod"
+            echo "Cannot determine Go version."
             exit 1
           fi
 
@@ -189,11 +204,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          VERSION="${{ steps.check.outputs.version }}"
-
           mkdir -p ../dist
 
-          BIN="../dist/new-api-android-arm64-${VERSION}"
+          VERSION="${{ steps.check.outputs.version }}"
+
+          # 使用固定文件名
+          BIN="../dist/new-api-android-arm64"
 
           echo "=========================================="
           echo "Building New API"
@@ -219,7 +235,7 @@ jobs:
           ls -lh "$BIN"
 
       # ==========================================
-      # 9. 验证二进制文件
+      # 9. 验证 Android 二进制文件
       # ==========================================
       - name: Verify Android binary
         if: steps.check.outputs.should_build == 'true'
@@ -227,11 +243,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          VERSION="${{ steps.check.outputs.version }}"
+          BIN="dist/new-api-android-arm64"
 
-          BIN="dist/new-api-android-arm64-${VERSION}"
-
-          echo "Checking binary..."
+          echo "Checking ELF architecture..."
 
           file "$BIN" | tee dist/build-info.txt
 
@@ -243,7 +257,7 @@ jobs:
 
           readelf -l "$BIN" | tee -a dist/build-info.txt
 
-          # 必须使用 Android Bionic linker
+          # 检查 Android Bionic linker
           grep -Fq "/system/bin/linker64" dist/build-info.txt
 
           echo
@@ -258,45 +272,42 @@ jobs:
         run: |
           set -euo pipefail
 
-          VERSION="${{ steps.check.outputs.version }}"
-
-          BIN="new-api-android-arm64-${VERSION}"
-
           cd dist
 
-          echo "Creating archive..."
+          # 固定压缩包名称
+          tar -czf new-api-android-arm64.tar.gz \
+            new-api-android-arm64
 
-          tar -czf "${BIN}.tar.gz" "$BIN"
-
-          echo "Generating SHA256..."
-
+          # 生成校验文件
           sha256sum \
-            "$BIN" \
-            "${BIN}.tar.gz" \
+            new-api-android-arm64 \
+            new-api-android-arm64.tar.gz \
             > SHA256SUMS
 
-          echo
           echo "Build artifacts:"
-
           ls -lh
 
           echo
+          echo "SHA256:"
           cat SHA256SUMS
 
       # ==========================================
-      # 11. 发布 New API 独立 Release
+      # 11. 更新固定 Tag 的 Release
       # ==========================================
       - name: Publish New API Release
         if: steps.check.outputs.should_build == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: new-api-${{ steps.check.outputs.version }}
-          name: New API ${{ steps.check.outputs.version }} - Termux ARM64
+          # 永远使用同一个 Tag
+          tag_name: new-api
+
+          # 永远使用同一个 Release 名称
+          name: New API - Termux Android ARM64
 
           body: |
             ## New API for Termux
 
-            Automatically built from the official upstream release.
+            Upstream-Version: ${{ steps.check.outputs.version }}
 
             ### Build Information
 
@@ -313,34 +324,37 @@ jobs:
 
             ### Installation
 
-            Download the Android ARM64 binary or tar.gz archive.
-
             ```bash
-            tar -xzf new-api-android-arm64-${{ steps.check.outputs.version }}.tar.gz
+            tar -xzf new-api-android-arm64.tar.gz
 
-            mv new-api-android-arm64-${{ steps.check.outputs.version }} new-api
+            chmod +x new-api-android-arm64
 
-            chmod +x new-api
+            mv new-api-android-arm64 new-api
 
             ./new-api -port 3000
             ```
-
-            ### SHA256
-
-            Verify downloaded files using SHA256SUMS.
 
             ### Official Source
 
             https://github.com/QuantumNous/new-api
 
-            https://github.com/QuantumNous/new-api/releases/tag/${{ steps.check.outputs.version }}
+            https://github.com/QuantumNous/new-api/releases/latest
 
+            ### SHA256
+
+            Verify downloaded files using SHA256SUMS.
+
+          # 所有版本使用固定附件名称
           files: |
-            dist/new-api-android-arm64-${{ steps.check.outputs.version }}
-            dist/new-api-android-arm64-${{ steps.check.outputs.version }}.tar.gz
+            dist/new-api-android-arm64
+            dist/new-api-android-arm64.tar.gz
             dist/SHA256SUMS
             dist/build-info.txt
 
+          # 覆盖同名附件
           overwrite_files: true
+
+          # 不修改自己仓库的 Latest Release
           make_latest: false
+
           fail_on_unmatched_files: true
